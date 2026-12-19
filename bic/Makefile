@@ -12,4 +12,3 @@ bic.exe: $(SRCS)
 
 clean:
 	rm -f bic.exe
-

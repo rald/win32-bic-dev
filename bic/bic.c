@@ -26,6 +26,9 @@
 
 #define WM_IRC_SOCK (WM_APP + 1)
 #define IDC_INPUT    101
+#define IDM_COPY     201
+#define IDM_COPY_ALL 202
+#define IDM_CLEAR    203
 
 enum { P_CHAT = 1, P_IN, P_SELF, P_STAT };
 
@@ -45,7 +48,8 @@ static HFONT g_font = NULL;
 static COLORREF g_bg_chat   = RGB(0x10, 0x12, 0x16);
 static COLORREF g_bg_in     = RGB(0x1C, 0x24, 0x2B);
 static COLORREF g_bg_scroll = RGB(0x20, 0x25, 0x2E);
-static HBRUSH g_br_chat = NULL, g_br_in = NULL, g_br_scroll = NULL;
+static COLORREF g_bg_sel    = RGB(0x2B, 0x4C, 0x7E);
+static HBRUSH g_br_chat = NULL, g_br_in = NULL, g_br_scroll = NULL, g_br_sel = NULL;
 
 static SOCKET g_sock = INVALID_SOCKET;
 static int g_sock_connected = 0;
@@ -66,6 +70,12 @@ static int g_wrap_cols = 80;
 static int g_sb_drag = 0;
 static int g_sb_drag_off = 0;
 static HBRUSH g_br_thumb = NULL;
+
+/* Chat selection state (in wrapped-line indices & character offsets) */
+static int g_sel_active = 0;
+static int g_sel_dragging = 0;
+static int g_sel_anchor_line = -1, g_sel_anchor_col = 0;
+static int g_sel_end_line = -1, g_sel_end_col = 0;
 
 /* Best-effort dark titlebar on Windows 10/11 without extra link libs */
 static void apply_dark_titlebar(HWND hwnd) {
@@ -195,6 +205,137 @@ static void get_sb_thumb(HWND hwnd, RECT *track, RECT *thumb) {
     int pos = max_s > 0 ? (int)((long long)(max_s - soff) * range_px / max_s) : 0;
     SetRect(thumb, track->left + 2, pos + 2, track->right - 2, pos + th - 2);
 }
+
+/* Clipboard & selection helpers */
+static void clear_selection(void) {
+    g_sel_active = 0;
+    g_sel_dragging = 0;
+    g_sel_anchor_line = g_sel_end_line = -1;
+    g_sel_anchor_col = g_sel_end_col = 0;
+}
+static void get_norm_selection(int *l0, int *c0, int *l1, int *c1) {
+    if (g_sel_anchor_line < g_sel_end_line ||
+        (g_sel_anchor_line == g_sel_end_line && g_sel_anchor_col <= g_sel_end_col)) {
+        *l0 = g_sel_anchor_line; *c0 = g_sel_anchor_col;
+        *l1 = g_sel_end_line;    *c1 = g_sel_end_col;
+    } else {
+        *l0 = g_sel_end_line;    *c0 = g_sel_end_col;
+        *l1 = g_sel_anchor_line; *c1 = g_sel_anchor_col;
+    }
+}
+static int copy_text_to_clipboard(HWND hwnd, const char *txt) {
+    if (!txt || !*txt) return 0;
+    size_t len = strlen(txt) + 1;
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!hmem) return 0;
+    void *ptr = GlobalLock(hmem);
+    if (!ptr) { GlobalFree(hmem); return 0; }
+    memcpy(ptr, txt, len);
+    GlobalUnlock(hmem);
+
+    if (!OpenClipboard(hwnd)) { GlobalFree(hmem); return 0; }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_TEXT, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return 0;
+    }
+    CloseClipboard();
+    return 1;
+}
+static int copy_selected_chat(HWND hwnd) {
+    if (!g_sel_active || wcnt <= 0) return 0;
+    int l0, c0, l1, c1;
+    get_norm_selection(&l0, &c0, &l1, &c1);
+    if (l0 < 0) l0 = 0;
+    if (l1 >= wcnt) l1 = wcnt - 1;
+    if (l0 > l1) return 0;
+
+    size_t cap = (size_t)(l1 - l0 + 1) * 516 + 1;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return 0;
+    size_t pos = 0;
+
+    for (int i = l0; i <= l1; i++) {
+        int len = (int)strlen(wbuf[i].t);
+        int sc = (i == l0) ? c0 : 0;
+        int ec = (i == l1) ? c1 : len;
+        if (sc < 0) sc = 0;
+        if (ec > len) ec = len;
+        if (ec > sc) {
+            size_t n = (size_t)(ec - sc);
+            memcpy(buf + pos, wbuf[i].t + sc, n);
+            pos += n;
+        }
+        if (i < l1) {
+            buf[pos++] = '\r';
+            buf[pos++] = '\n';
+        }
+    }
+    buf[pos] = '\0';
+
+    int ok = (pos > 0) && copy_text_to_clipboard(hwnd, buf);
+    free(buf);
+    return ok;
+}
+static int copy_all_chat(HWND hwnd) {
+    if (wcnt <= 0) return 0;
+    size_t cap = (size_t)wcnt * 516 + 1;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return 0;
+    size_t pos = 0;
+    for (int i = 0; i < wcnt; i++) {
+        size_t n = strlen(wbuf[i].t);
+        memcpy(buf + pos, wbuf[i].t, n);
+        pos += n;
+        if (i + 1 < wcnt) {
+            buf[pos++] = '\r';
+            buf[pos++] = '\n';
+        }
+    }
+    buf[pos] = '\0';
+    int ok = (pos > 0) && copy_text_to_clipboard(hwnd, buf);
+    free(buf);
+    return ok;
+}
+static void hit_test_chat(HWND hwnd, POINT pt, int *out_line, int *out_col) {
+    int vr = vis_rows(hwnd);
+    int end_i = wcnt - soff; if (end_i < 0) end_i = 0;
+    int start_i = end_i - vr; if (start_i < 0) start_i = 0;
+
+    int row = (pt.y - 2) / (g_line_h > 0 ? g_line_h : 18);
+    if (row < 0) row = 0;
+    int line_idx = start_i + row;
+    if (wcnt <= 0) { *out_line = -1; *out_col = 0; return; }
+    if (line_idx >= wcnt) line_idx = wcnt - 1;
+    if (line_idx < 0) line_idx = 0;
+
+    HDC hdc = GetDC(hwnd);
+    HFONT old = (HFONT)SelectObject(hdc, g_font);
+    const char *t = wbuf[line_idx].t;
+    int len = (int)strlen(t);
+    int x = pt.x - 8;
+    int col = 0;
+    if (x <= 0) {
+        col = 0;
+    } else {
+        int lo = 0, hi = len;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            SIZE sz = {0};
+            GetTextExtentPoint32A(hdc, t, mid, &sz);
+            if (sz.cx <= x) lo = mid;
+            else hi = mid - 1;
+        }
+        col = lo;
+    }
+    SelectObject(hdc, old);
+    ReleaseDC(hwnd, hdc);
+
+    *out_line = line_idx;
+    *out_col = col;
+}
+
 static void push_wrap(short p, const char *s, int len) {
     if (len < 0) len = 0;
     if (len >= (int)sizeof(wbuf[0].t)) len = (int)sizeof(wbuf[0].t) - 1;
@@ -236,6 +377,7 @@ static void rebuild_wrap(HWND hwnd) {
         Entry *e = &hbuf[(hstart + i) % MAX_HIST];
         wrap_text(e->p, e->t, g_wrap_cols);
     }
+    clear_selection();
     if (soff > max_soff(hwnd)) soff = max_soff(hwnd);
     update_scrollbar(hwnd);
 }
@@ -268,6 +410,7 @@ static void add_stat(const char *fmt, ...) {
 }
 static void clear_chat(void) {
     hcnt = hstart = wcnt = soff = 0;
+    clear_selection();
     if (g_hwnd) {
         update_scrollbar(g_hwnd);
         InvalidateRect(g_hwnd, NULL, FALSE);
@@ -566,6 +709,9 @@ static LRESULT CALLBACK InputProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageA(hwnd, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
         int icur = (int)s1;
 
+        if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (s0 == s1 && g_sel_active && copy_selected_chat(g_hwnd)) return 0;
+        }
         if (wp == VK_RETURN) {
             if (ilen > 0) {
                 soff = 0;
@@ -627,6 +773,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_br_chat   = CreateSolidBrush(g_bg_chat);
         g_br_in     = CreateSolidBrush(g_bg_in);
         g_br_scroll = CreateSolidBrush(g_bg_scroll);
+        g_br_sel    = CreateSolidBrush(g_bg_sel);
         g_br_thumb  = CreateSolidBrush(RGB(0x46, 0x50, 0x61));
         apply_dark_titlebar(hwnd);
 
@@ -653,6 +800,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETFOCUS:
         if (g_input) SetFocus(g_input);
         return 0;
+    case WM_SETCURSOR:
+        if ((HWND)wp == hwnd && LOWORD(lp) == HTCLIENT) {
+            POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+            RECT rc; GetClientRect(hwnd, &rc);
+            if (pt.y < chat_height_px(hwnd) && pt.x < rc.right - SB_WIDTH) {
+                SetCursor(LoadCursorA(NULL, IDC_IBEAM));
+                return TRUE;
+            }
+        }
+        break;
     case WM_CTLCOLOREDIT:
         if ((HWND)lp == g_input) {
             HDC hdc = (HDC)wp;
@@ -664,6 +821,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORSCROLLBAR:
         return (LRESULT)g_br_scroll;
     case WM_KEYDOWN: {
+        if ((wp == 'C' || wp == VK_INSERT) && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (copy_selected_chat(hwnd)) return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) && wcnt > 0) {
+            g_sel_active = 1;
+            g_sel_anchor_line = 0; g_sel_anchor_col = 0;
+            g_sel_end_line = wcnt - 1; g_sel_end_col = (int)strlen(wbuf[wcnt - 1].t);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         int st = vis_rows(hwnd) - 1;
         if (wp == VK_PRIOR) soff += st > 0 ? st : 1;
         else if (wp == VK_NEXT) soff -= st > 0 ? st : 1;
@@ -704,6 +871,36 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (pt.y < chat_height_px(hwnd) && wcnt > 0) {
+            int line_idx = 0, col = 0;
+            hit_test_chat(hwnd, pt, &line_idx, &col);
+            g_sel_dragging = 1;
+            g_sel_active = 1;
+            g_sel_anchor_line = g_sel_end_line = line_idx;
+            g_sel_anchor_col = g_sel_end_col = col;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        break;
+    }
+    case WM_LBUTTONDBLCLK: {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        if (pt.y < chat_height_px(hwnd) && wcnt > 0) {
+            int line_idx = 0, col = 0;
+            hit_test_chat(hwnd, pt, &line_idx, &col);
+            const char *t = wbuf[line_idx].t;
+            int len = (int)strlen(t);
+            int s = col, e = col;
+            while (s > 0 && is_word_ch((unsigned char)t[s - 1])) s--;
+            while (e < len && is_word_ch((unsigned char)t[e])) e++;
+            g_sel_active = (e > s);
+            g_sel_anchor_line = g_sel_end_line = line_idx;
+            g_sel_anchor_col = s;
+            g_sel_end_col = e;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         break;
     }
     case WM_MOUSEMOVE:
@@ -720,6 +917,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
+        if (g_sel_dragging) {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            int line_idx = 0, col = 0;
+            hit_test_chat(hwnd, pt, &line_idx, &col);
+            g_sel_end_line = line_idx;
+            g_sel_end_col = col;
+            g_sel_active = !(g_sel_anchor_line == g_sel_end_line && g_sel_anchor_col == g_sel_end_col);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         break;
     case WM_LBUTTONUP:
         if (g_sb_drag) {
@@ -727,7 +934,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseCapture();
             return 0;
         }
+        if (g_sel_dragging) {
+            g_sel_dragging = 0;
+            ReleaseCapture();
+            return 0;
+        }
         break;
+    case WM_RBUTTONUP: {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        if (pt.y < chat_height_px(hwnd)) {
+            HMENU menu = CreatePopupMenu();
+            AppendMenuA(menu, MF_STRING | (g_sel_active ? MF_ENABLED : MF_GRAYED), IDM_COPY, "Copy\tCtrl+C");
+            AppendMenuA(menu, MF_STRING | (wcnt > 0 ? MF_ENABLED : MF_GRAYED), IDM_COPY_ALL, "Copy All");
+            AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuA(menu, MF_STRING, IDM_CLEAR, "Clear Chat");
+
+            POINT scr = pt;
+            ClientToScreen(hwnd, &scr);
+            int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, scr.x, scr.y, 0, hwnd, NULL);
+            DestroyMenu(menu);
+
+            if (cmd == IDM_COPY) copy_selected_chat(hwnd);
+            else if (cmd == IDM_COPY_ALL) copy_all_chat(hwnd);
+            else if (cmd == IDM_CLEAR) clear_chat();
+            return 0;
+        }
+        break;
+    }
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -753,13 +986,36 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int end_i = wcnt - soff; if (end_i < 0) end_i = 0;
         int start_i = end_i - vr; if (start_i < 0) start_i = 0;
 
+        int sel_l0 = -1, sel_c0 = 0, sel_l1 = -1, sel_c1 = 0;
+        if (g_sel_active) get_norm_selection(&sel_l0, &sel_c0, &sel_l1, &sel_c1);
+
         for (int i = start_i, r = 0; i < end_i && r < vr; i++, r++) {
             COLORREF fg = RGB(0xE0, 0xE4, 0xEA);
             if (wbuf[i].p == P_SELF) fg = RGB(0x66, 0xE0, 0x8A);
             else if (wbuf[i].p == P_STAT) fg = RGB(0xF0, 0xC6, 0x54);
             SetTextColor(memdc, fg);
-            RECT lr = {8, r * g_line_h + 2, cw - SB_WIDTH - 8, (r + 1) * g_line_h + 2};
+
+            int y0 = r * g_line_h + 2;
+            int y1 = (r + 1) * g_line_h + 2;
+            RECT lr = {8, y0, cw - SB_WIDTH - 8, y1};
             DrawTextA(memdc, wbuf[i].t, -1, &lr, DT_SINGLELINE | DT_NOPREFIX);
+
+            if (g_sel_active && i >= sel_l0 && i <= sel_l1) {
+                int len = (int)strlen(wbuf[i].t);
+                int sc = (i == sel_l0) ? sel_c0 : 0;
+                int ec = (i == sel_l1) ? sel_c1 : len;
+                if (sc < 0) sc = 0;
+                if (ec > len) ec = len;
+                if (ec > sc) {
+                    SIZE sz_s = {0}, sz_e = {0};
+                    GetTextExtentPoint32A(memdc, wbuf[i].t, sc, &sz_s);
+                    GetTextExtentPoint32A(memdc, wbuf[i].t, ec, &sz_e);
+                    RECT sr = {8 + sz_s.cx, y0, 8 + sz_e.cx, y1};
+                    FillRect(memdc, &sr, g_br_sel);
+                    SetTextColor(memdc, RGB(0xFF, 0xFF, 0xFF));
+                    DrawTextA(memdc, wbuf[i].t + sc, ec - sc, &sr, DT_SINGLELINE | DT_NOPREFIX);
+                }
+            }
         }
 
         if (soff > 0) {
@@ -859,6 +1115,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_br_chat) DeleteObject(g_br_chat);
         if (g_br_in) DeleteObject(g_br_in);
         if (g_br_scroll) DeleteObject(g_br_scroll);
+        if (g_br_sel) DeleteObject(g_br_sel);
         if (g_br_thumb) DeleteObject(g_br_thumb);
         PostQuitMessage(0);
         return 0;
@@ -948,11 +1205,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nCmdShow) 
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.style = CS_DBLCLKS;
     wc.lpszClassName = "BicWin32Class";
     RegisterClassExA(&wc);
 
     char title[256];
-//    snprintf(title, sizeof(title), "bic %s - %s:%s", BIC_VERSION, srv, prt);
     snprintf(title, sizeof(title), "BIC IRC Client");
 
     HWND hwnd = CreateWindowExA(0, wc.lpszClassName, title,
